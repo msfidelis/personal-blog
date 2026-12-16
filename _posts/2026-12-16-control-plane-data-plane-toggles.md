@@ -1,6 +1,6 @@
 ---
 layout: post
-image: assets/images/staff/capa-feedback-2.png
+image: assets/images/blueprint/toggle/capa-toggles.png
 author: matheus
 featured: false
 published: true
@@ -361,6 +361,7 @@ Utilizamos a mesma estratégia durante reconexões. Ao invés de solicitar um hi
 
 ### Propagação Incremental
 
+
 ```mermaid
 sequenceDiagram
     actor OP as Operador
@@ -388,6 +389,8 @@ sequenceDiagram
 
 No fluxo convencional de uma alteração, as réplicas recebem a notificação do PostgreSQL, consultam o snapshot atualizado e calculam as diferenças necessárias para suas sessões. O delta representa a transição entre duas revisões e contém somente as toggles alteradas ou removidas.
 
+![Delta](/assets/images/blueprint/toggle/toggle-delta.png)
+
 O cálculo compara a revisão de cada toggle nos dois snapshots. As chaves que restam em `prev` ao final existiam apenas no estado anterior e, portanto, foram removidas:
 
 ```go
@@ -404,6 +407,7 @@ for _, t := range new.Toggles {
 ```
 
 Em um namespace com 50 toggles booleanas, observei mensagens de aproximadamente 70 bytes para uma alteração individual, em comparação com cerca de 2,4 KB de um snapshot completo. Essa redução se torna relevante quando precisamos distribuir a mesma mudança para milhares de conexões. Ainda assim, a leitura realizada pelo hub continua sendo do namespace completo: a otimização acontece principalmente no tráfego entre o control plane e os data planes.
+
 
 <br>
 
@@ -529,12 +533,12 @@ O principal trade-off é que o hub precisa consultar o namespace inteiro mesmo q
 
 ### Push Proativo
 
-A cada `PUSH_INTERVAL`, o hub realiza uma nova leitura do namespace e disponibiliza um snapshot completo para todas as sessões conectadas, independentemente de a revisão ter mudado. O objetivo desse mecanismo é corrigir tanto uma notificação perdida quanto possíveis divergências na representação local do estado, sem depender da ocorrência de uma nova escrita.
+A cada `PUSH_INTERVAL`, o Control Plane realiza uma nova leitura do namespace e disponibiliza um snapshot completo para todas as sessões conectadas, independentemente de a revisão ter mudado. O objetivo desse mecanismo é corrigir tanto uma notificação perdida quanto possíveis divergências na representação local do estado, sem depender da ocorrência de uma nova escrita.
 
 ```mermaid
 sequenceDiagram
     participant DB as Store
-    participant H as Hub
+    participant H as Control Plane
     participant A as checkout-a
     participant B as checkout-b
     loop a cada PUSH_INTERVAL em cada réplica
@@ -558,6 +562,8 @@ sequenceDiagram
 
 Podemos dimensionar o intervalo a partir do tempo de defasagem que estamos dispostos a tolerar quando o fluxo reativo falhar, considerando também o volume de dados a ser distribuído. Um intervalo muito pequeno pode transformar a distribuição periódica no principal componente de custo da plataforma, mesmo em períodos em que nenhuma toggle é alterada.
 
+![Push](/assets/images/blueprint/toggle/toggle-snapshot.png)
+
 Caso a leitura do PostgreSQL falhe, o ciclo não produz um novo snapshot. Os data planes permanecem utilizando o estado que já possuem até que o control plane consiga consultar novamente a fonte de verdade.
 
 ### Pull Proativo
@@ -567,7 +573,7 @@ Além de depender do mecanismo periódico do servidor, cada data plane pode inic
 ```mermaid
 sequenceDiagram
     participant DP as Data plane
-    participant H as Hub
+    participant H as Control Plane
     participant DB as Store
     participant N as Outros clientes
     loop a cada PULL_INTERVAL de cada instância
@@ -825,6 +831,8 @@ A aplicação dessa arquitetura faz sentido enquanto preservamos algumas premiss
 <br>
 
 ## Referências
+
+[Github Repo - Control Plane e Dataplane](https://github.com/msfidelis/feature-toggles-control-plane)
 
 [Feature Toggles (aka Feature Flags) - Pete Hodgson](https://martinfowler.com/articles/feature-toggles.html)
 
