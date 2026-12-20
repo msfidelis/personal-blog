@@ -105,10 +105,10 @@ Internamente, cada réplica é composta por quatro componentes:
 ```mermaid
 flowchart LR
     REST[API REST] -->|grava| STORE[Store]
-    STORE -->|namespace mudou| HUB[Hub<br/>um tópico por namespace]
-    HUB -->|lê o estado atual| STORE
-    HUB -->|snapshot pendente| S1[Sessão 1]
-    HUB -->|snapshot pendente| SN[Sessão N]
+    STORE -->|namespace mudou| Control-Plane[Control Plane<br/>um tópico por namespace]
+    Control-Plane -->|lê o estado atual| STORE
+    Control-Plane -->|snapshot pendente| S1[Sessão 1]
+    Control-Plane -->|snapshot pendente| SN[Sessão N]
     S1 --> G[Servidor gRPC]
     SN --> G
     G -->|ACK e NACK| S1
@@ -116,10 +116,10 @@ flowchart LR
 
 - **API REST:** interface administrativa responsável pela validação e persistência das operações sobre namespaces e toggles.
 - **Store:** abstração de armazenamento que também expõe um mecanismo de notificação de mudanças.
-- **Hub:** componente responsável por gerenciar os tópicos por namespace, agrupar as demandas de leitura e disponibilizar o estado para as sessões conectadas.
+- **Control Plane:** componente responsável por gerenciar os tópicos por namespace, agrupar as demandas de leitura e disponibilizar o estado para as sessões conectadas.
 - **Servidor gRPC:** interface responsável pelo ciclo de vida das sessões e pela comunicação bidirecional com os data planes.
 
-Uma decisão que tomei na implementação foi não acoplar a API REST diretamente ao hub. Tanto uma escrita realizada na própria réplica quanto uma escrita realizada em outra instância passam pelo mesmo mecanismo de notificação do store. Desta forma, o fluxo responsável pela distribuição não precisa conhecer a origem da alteração, o que simplifica a evolução da arquitetura de uma instalação local para uma topologia com múltiplas réplicas.
+Uma decisão que tomei na implementação foi não acoplar a API REST diretamente ao Control Plane. Tanto uma escrita realizada na própria réplica quanto uma escrita realizada em outra instância passam pelo mesmo mecanismo de notificação do store. Desta forma, o fluxo responsável pela distribuição não precisa conhecer a origem da alteração, o que simplifica a evolução da arquitetura de uma instalação local para uma topologia com múltiplas réplicas.
 
 <br>
 
@@ -182,7 +182,7 @@ _, err = tx.Exec(ctx, `SELECT pg_notify($1, $2)`, channel, namespace)
 
 O payload da notificação contém apenas o nome do namespace. Cada réplica que estiver escutando o canal relê o estado desejado no banco e o distribui para seus clientes. Não utilizamos o `NOTIFY` como armazenamento de eventos, mas como um mecanismo de sinalização de que existe um estado potencialmente diferente a ser consultado.
 
-Do lado de quem escuta, cada réplica mantém uma conexão dedicada e repassa o nome do namespace ao hub, representado aqui pela função `fn`:
+Do lado de quem escuta, cada réplica mantém uma conexão dedicada e repassa o nome do namespace ao Control Plane, representado aqui pela função `fn`:
 
 ```go
 if _, err := conn.Exec(ctx, `LISTEN `+channel); err != nil {
@@ -198,30 +198,84 @@ for {
 }
 ```
 
+```mermaid
+flowchart TB
+    admin["Frontend / API REST"]
+
+    subgraph cp["Control plane"]
+        cp1["Réplica 1"]
+        cp2["Réplica 2"]
+    end
+
+    subgraph pg["Postgres"]
+        db[("Tabelas<br/>namespaces e toggles")]
+        ch{{"toggle_changes"}}
+    end
+
+    subgraph dp["Data planes"]
+        dpa["checkout-a"]
+        dpb["checkout-b"]
+    end
+
+    admin -->|"1. altera a flag"| cp1
+    cp1 -->|"2. grava a flag e chama pg_notify<br/>na mesma transação"| db
+    db -->|"3. COMMIT libera o aviso"| ch
+    ch -.->|"4. NOTIFY: checkout"| cp1
+    ch -.->|"4. NOTIFY: checkout"| cp2
+    cp1 <-->|"5. relê o snapshot"| db
+    cp2 <-->|"5. relê o snapshot"| db
+    cp1 ==>|"6. stream gRPC"| dpa
+    cp2 ==>|"6. stream gRPC"| dpb
+```
+
 Existem algumas restrições relevantes nessa escolha. O PostgreSQL não mantém um histórico de notificações para consumidores desconectados, razão pela qual uma réplica precisa reler seus namespaces ativos quando restabelece a sessão de `LISTEN`. Além disso, transações que utilizam `NOTIFY` disputam um lock global durante o commit, uma característica explorada no artigo da Recall.ai listado nas referências. Embora nossa serialização por namespace ocorra em registros distintos, a etapa de notificação pode introduzir contenção global entre essas transações. Por fim, o `LISTEN` exige uma conexão dedicada à sessão, não sendo compatível com o modo de transaction pooling do PgBouncer.
 
-| Estratégia | Característica favorável | Restrição |
-|---|---|---|
-| `LISTEN/NOTIFY` | Sinalização vinculada ao commit, sem broker adicional | Ausência de retenção e contenção entre commits com notificações |
-| Broker externo | Distribuição independente do mecanismo nativo do banco | Coordenação entre persistência e publicação, além de mais infraestrutura |
-| Polling pelas réplicas | Simplicidade e portabilidade | Relação direta entre frequência de consulta, custo e latência |
+#### Sequência de um update de flag
+
+```mermaid
+sequenceDiagram
+    autonumber
+    actor U as Usuário
+    participant CP1 as Control plane 1
+    participant PG as Postgres
+    participant CP2 as Control plane 2
+    participant DPA as Data plane A
+    participant DPB as Data plane B
+
+    Note over CP1,CP2: Cada réplica mantém uma conexão dedicada com LISTEN toggle_changes
+
+    U->>CP1: Altera a flag (REST)
+    rect rgba(120, 160, 220, 0.15)
+        Note over CP1,PG: Transação única
+        CP1->>PG: Incrementa a revisão do namespace
+        CP1->>PG: Grava a flag
+        CP1->>PG: pg_notify(toggle_changes, checkout)
+        CP1->>PG: COMMIT
+    end
+    CP1-->>U: Alteração confirmada
+
+    par Réplica 1
+        PG-->>CP1: Aviso: checkout mudou
+        CP1->>PG: Lê o snapshot atual
+        PG-->>CP1: Flags e revisão
+        CP1->>DPA: Envia o snapshot (gRPC)
+        DPA-->>CP1: ACK da revisão
+    and Réplica 2
+        PG-->>CP2: Aviso: checkout mudou
+        CP2->>PG: Lê o snapshot atual
+        PG-->>CP2: Flags e revisão
+        CP2->>DPB: Envia o snapshot (gRPC)
+        DPB-->>CP2: ACK da revisão
+    end
+
+    Note over CP1,DPB: Se um aviso se perder, a releitura na reconexão e o reenvio periódico corrigem o estado
+```
+
+<br>
 
 A escolha pelo PostgreSQL não deve ser interpretada como uma recomendação genérica para implementar sistemas de mensageria sobre bancos relacionais. Ela está diretamente relacionada ao baixo volume esperado de escritas e à possibilidade de recuperar o estado através de uma nova leitura. Se uma notificação for perdida, ainda temos mecanismos de reconciliação que exploraremos adiante.
 
-### Driver Embarcado com bbolt
 
-Além do PostgreSQL, implementei um driver de persistência sobre o bbolt, uma biblioteca de armazenamento chave-valor embarcada utilizada pelo etcd. A ideia é permitir que o control plane seja executado localmente ou em instalações de menor porte sem a necessidade de provisionar um servidor de banco de dados.
-
-O bbolt utiliza um arquivo local e, nesta implementação, suporta apenas uma réplica do control plane. Um segundo processo não consegue abrir o mesmo arquivo para escrita simultaneamente. É importante não confundir essa característica com a arquitetura distribuída do etcd, cuja replicação é implementada através do algoritmo Raft em uma camada acima do armazenamento local.
-
-| | PostgreSQL | bbolt |
-|---|---|---|
-| Réplicas do control plane | N | 1 |
-| Aviso de mudança | `LISTEN/NOTIFY` | Chamada em memória após o commit |
-| Infraestrutura | Servidor de banco | Um arquivo |
-| Uso indicado | Ambientes compartilhados | Desenvolvimento, borda, instalação única |
-
-Ambos os drivers implementam a mesma interface de persistência e passam pela mesma suíte de testes de contrato. O hub e o servidor gRPC continuam utilizando o mesmo fluxo lógico, independentemente do mecanismo de armazenamento adotado.
 
 <br>
 
@@ -282,7 +336,7 @@ go func() { acks <- s.receive(ctx, session, log, incoming, recvErr) }()
 
 for {
     select {
-    case <-s.hub.Done():
+    case <-s.Control Plane.Done():
         return errShutdown
     case err := <-acks:
         return err
@@ -338,7 +392,7 @@ O status `IN_SYNC` indica que a revisão confirmada pelo cliente corresponde à 
 sequenceDiagram
     participant DP as Data plane
     participant G as Servidor gRPC
-    participant H as Hub
+    participant H as Control Plane
     participant DB as Store
     DP->>G: Subscribe(checkout, checkout-a)
     G->>H: registra a sessão
@@ -351,7 +405,7 @@ sequenceDiagram
     DP->>G: Ack(5)
 ```
 
-Ao iniciar um stream, o data plane envia um `Subscribe` contendo o namespace e seu identificador. O servidor registra a sessão no hub e disponibiliza um snapshot completo das configurações daquele namespace, incluindo sua revisão. O cliente valida o conteúdo, substitui seu estado local e confirma a revisão recebida.
+Ao iniciar um stream, o data plane envia um `Subscribe` contendo o namespace e seu identificador. O servidor registra a sessão no Control Plane e disponibiliza um snapshot completo das configurações daquele namespace, incluindo sua revisão. O cliente valida o conteúdo, substitui seu estado local e confirma a revisão recebida.
 
 Existe uma condição de corrida que precisamos evitar nesse processo. Se realizarmos a leitura do snapshot antes de registrar o cliente como interessado nas alterações do namespace, uma escrita pode ocorrer entre essas duas operações. A alteração não estará presente no snapshot lido e sua notificação poderá não alcançar aquela sessão. Por isso, registramos a sessão antes de disparar a leitura, permitindo que alterações concorrentes sejam contempladas pela própria consulta ou por uma nova sinalização pendente.
 
@@ -406,7 +460,7 @@ for _, t := range new.Toggles {
 }
 ```
 
-Em um namespace com 50 toggles booleanas, observei mensagens de aproximadamente 70 bytes para uma alteração individual, em comparação com cerca de 2,4 KB de um snapshot completo. Essa redução se torna relevante quando precisamos distribuir a mesma mudança para milhares de conexões. Ainda assim, a leitura realizada pelo hub continua sendo do namespace completo: a otimização acontece principalmente no tráfego entre o control plane e os data planes.
+Em um namespace com 50 toggles booleanas, observei mensagens de aproximadamente 70 bytes para uma alteração individual, em comparação com cerca de 2,4 KB de um snapshot completo. Essa redução se torna relevante quando precisamos distribuir a mesma mudança para milhares de conexões. Ainda assim, a leitura realizada pelo Control Plane continua sendo do namespace completo: a otimização acontece principalmente no tráfego entre o control plane e os data planes.
 
 
 <br>
@@ -481,13 +535,14 @@ flowchart LR
     DP -->|pull proativo: Pull a cada intervalo| CP
 ```
 
-O mecanismo reativo é responsável pela baixa latência em condições normais. Os mecanismos proativos, por sua vez, nos dão oportunidades recorrentes de corrigir divergências. Não são caminhos completamente independentes, uma vez que compartilham o banco, o hub e, no caso dos clientes conectados, o próprio stream. A combinação protege contra a perda de determinados sinais, mas não elimina a necessidade de restabelecer esses componentes quando eles falham.
+O mecanismo reativo é responsável pela baixa latência em condições normais. Os mecanismos proativos, por sua vez, nos dão oportunidades recorrentes de corrigir divergências. Não são caminhos completamente independentes, uma vez que compartilham o banco, o Control Plane e, no caso dos clientes conectados, o próprio stream. A combinação protege contra a perda de determinados sinais, mas não elimina a necessidade de restabelecer esses componentes quando eles falham.
 
 ### Coalescing de Notificações e Pull Reativo
 
+
 Uma das decisões de design mais relevantes dessa arquitetura é a de não transportar o valor da toggle através da notificação do PostgreSQL. Imagine que sejam realizadas três alterações consecutivas em um namespace. Se cada mensagem contiver uma atualização que precise ser aplicada individualmente, teremos que lidar com a ordenação das mensagens, a deduplicação e a recuperação de mudanças perdidas.
 
-Como nossa fonte de verdade é o banco, podemos tratar cada notificação apenas como um indicativo de que existe um estado potencialmente novo a ser consultado. Receber uma notificação duplicada pode provocar uma leitura desnecessária, mas não muda a semântica da atualização. Receber notificações fora de ordem também não significa aplicar estados fora de ordem, pois a consulta busca o estado atual. Se perdermos uma notificação, uma leitura posterior pode recompor a configuração por inteiro.
+Como nossa fonte de verdade é o banco, podemos tratar cada notificação apenas como um indicativo de que existe um estado potencialmente novo a ser consultado. **Receber uma notificação duplicada pode provocar uma leitura desnecessária, mas não muda a semântica da atualização**. Receber notificações fora de ordem também **não significa aplicar estados fora de ordem, pois a consulta busca o estado atual**. Se perdermos uma notificação, **uma leitura posterior pode recompor a configuração integralmente**.
 
 Na implementação em Go, cada tópico possui um canal com capacidade para um único sinal. Se uma notificação já estiver pendente, não precisamos enfileirar mais uma para representar o mesmo namespace:
 
@@ -527,9 +582,9 @@ for {
 }
 ```
 
-Ao invés de disparar uma leitura no PostgreSQL para cada cliente interessado, podemos compartilhar o snapshot produzido entre as sessões de um mesmo namespace na réplica. Mil clientes conectados não implicam, necessariamente, mil consultas por alteração. A quantidade de leituras dependerá da frequência dos sinais e da capacidade de agrupá-los enquanto o hub estiver processando outras solicitações.
+Ao invés de disparar uma leitura no PostgreSQL para cada cliente interessado, podemos **compartilhar o snapshot produzido entre as sessões de um mesmo namespace na réplica**. **Mil clientes conectados não implicam, necessariamente, mil consultas por alteração.** A quantidade de leituras dependerá da frequência dos sinais e da capacidade de agrupá-los enquanto o control-plane estiver processando outras solicitações.
 
-O principal trade-off é que o hub precisa consultar o namespace inteiro mesmo quando uma única toggle é alterada. Essa estratégia é interessante enquanto os namespaces possuem uma quantidade relativamente pequena de configurações. Caso passemos a distribuir dezenas de milhares de recursos em um único namespace, o custo de leitura e serialização dos snapshots precisa ser considerado no desenho da arquitetura.
+O principal trade-off é que o Control Plane precisa consultar o namespace inteiro mesmo quando uma única toggle é alterada. Essa estratégia é interessante enquanto os namespaces possuem uma quantidade relativamente pequena de configurações. Caso passemos a distribuir dezenas de milhares de recursos em um único namespace, o custo de leitura e serialização dos snapshots precisa ser considerado no desenho da arquitetura.
 
 ### Push Proativo
 
@@ -588,7 +643,7 @@ sequenceDiagram
     end
 ```
 
-A leitura provocada por um cliente também pode beneficiar os demais. Caso o hub identifique uma revisão diferente durante a consulta, ele disponibiliza a alteração para as outras sessões do namespace conectadas à mesma réplica. O cliente que solicitou a sincronização recebe o snapshot completo; as demais sessões podem receber apenas o delta necessário.
+A leitura provocada por um cliente também pode beneficiar os demais. Caso o Control Plane identifique uma revisão diferente durante a consulta, ele disponibiliza a alteração para as outras sessões do namespace conectadas à mesma réplica. O cliente que solicitou a sincronização recebe o snapshot completo; as demais sessões podem receber apenas o delta necessário.
 
 Manter o pull dentro do mesmo stream simplifica a ordenação das mensagens enviadas ao consumidor. Se utilizássemos uma API síncrona independente para buscar o snapshot, precisaríamos lidar com a possibilidade de uma resposta antiga chegar depois da aplicação de um delta mais recente. O gRPC preserva a ordem das mensagens enviadas em uma mesma direção do stream, o que, associado à serialização dos envios por sessão, permite centralizar esse controle.
 
@@ -619,7 +674,7 @@ Para validar esse mecanismo, alterei o estado de uma toggle diretamente no Postg
 
 ### Estratégia de Sincronização por Sessão
 
-Embora o hub trabalhe com um snapshot compartilhado, cada sessão pode estar em uma revisão diferente ou ter solicitado uma sincronização completa. A decisão entre enviar um delta, um snapshot ou não realizar um envio é tomada individualmente, considerando o contexto do stream.
+Embora o Control Plane trabalhe com um snapshot compartilhado, cada sessão pode estar em uma revisão diferente ou ter solicitado uma sincronização completa. A decisão entre enviar um delta, um snapshot ou não realizar um envio é tomada individualmente, considerando o contexto do stream.
 
 ```mermaid
 flowchart TD
@@ -763,7 +818,7 @@ Em um segundo experimento, realizei 2.000 escritas utilizando 20 conexões conco
 
 Cada cliente recebeu entre 1.167 e 1.187 deltas, uma redução de aproximadamente 41% em relação à quantidade de escritas realizadas. Todos terminaram na revisão final do namespace. A latência, por sua vez, aumentou: o p50 ficou entre 36 e 38 ms e o p99 entre 176 e 188 ms.
 
-Esse experimento ajuda a ilustrar o efeito do coalescing em dois pontos da arquitetura: no agrupamento dos sinais que provocam leituras no hub e na substituição dos snapshots pendentes por sessão. Conseguimos absorver uma rajada sem obrigar cada consumidor a processar todas as alterações intermediárias. Para este domínio, a quantidade de mensagens entregues não precisa corresponder à quantidade de escritas realizadas; a convergência para o estado final é o aspecto relevante.
+Esse experimento ajuda a ilustrar o efeito do coalescing em dois pontos da arquitetura: no agrupamento dos sinais que provocam leituras no Control Plane e na substituição dos snapshots pendentes por sessão. Conseguimos absorver uma rajada sem obrigar cada consumidor a processar todas as alterações intermediárias. Para este domínio, a quantidade de mensagens entregues não precisa corresponder à quantidade de escritas realizadas; a convergência para o estado final é o aspecto relevante.
 
 <br>
 
@@ -785,7 +840,7 @@ tráfego de mudanças  ≈ N × C × D × W
 
 A primeira expressão estima as leituras decorrentes dos ciclos periódicos, das solicitações dos clientes e das notificações de mudança. Ela desconsidera conexões iniciais, reconexões e novas tentativas após falhas. O agrupamento de sinais pode reduzir o volume de leituras efetivamente realizado. A segunda expressão representa o tráfego de snapshots em regime periódico, assumindo que cada solicitação resulte em um envio completo. A terceira estima o tráfego do caminho incremental, considerando um delta de tamanho `D` por escrita e distribuição para todos os clientes. Na prática, o tamanho dos deltas varia e o agrupamento de escritas pode alterar tanto sua quantidade quanto seu tamanho.
 
-O push periódico realiza uma leitura compartilhada por namespace a cada ciclo, enquanto o pull periódico pode provocar até uma leitura por cliente, uma vez que as solicitações são realizadas de maneira independente. Pedidos que coincidam enquanto o hub estiver processando sinais podem ser agrupados.
+O push periódico realiza uma leitura compartilhada por namespace a cada ciclo, enquanto o pull periódico pode provocar até uma leitura por cliente, uma vez que as solicitações são realizadas de maneira independente. Pedidos que coincidam enquanto o Control Plane estiver processando sinais podem ser agrupados.
 
 Considere uma réplica com 5.000 clientes em um namespace, snapshots de 2,4 KB, push a cada 30 segundos e pull a cada 60 segundos. Teríamos aproximadamente 600 KB/s de tráfego periódico e até 83 leituras por segundo provocadas apenas pelo pull. Se aumentarmos o snapshot para 100 KB, mantendo as demais variáveis, o tráfego periódico passa para aproximadamente 25 MB/s, desconsiderando overhead de protocolo e retransmissões.
 
@@ -832,7 +887,7 @@ A aplicação dessa arquitetura faz sentido enquanto preservamos algumas premiss
 
 ## Referências
 
-[Github Repo - Control Plane e Dataplane](https://github.com/msfidelis/feature-toggles-control-plane)
+[GitControl Plane Repo - Control Plane e Dataplane](https://gitControl Plane.com/msfidelis/feature-toggles-control-plane)
 
 [Feature Toggles (aka Feature Flags) - Pete Hodgson](https://martinfowler.com/articles/feature-toggles.html)
 
@@ -852,7 +907,7 @@ A aplicação dessa arquitetura faz sentido enquanto preservamos algumas premiss
 
 [Keepalive - gRPC](https://grpc.io/docs/guides/keepalive/)
 
-[bbolt - etcd-io](https://github.com/etcd-io/bbolt)
+[bbolt - etcd-io](https://gitControl Plane.com/etcd-io/bbolt)
 
 [OpenFeature](https://openfeature.dev/)
 
